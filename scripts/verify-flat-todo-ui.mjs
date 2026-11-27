@@ -124,6 +124,13 @@ try {
   await page.mouse.up();
   assert.equal(await table.locator('tr[data-task-id]').last().getAttribute('data-task-id'), "other-subject");
   assert.equal(await activeRow.locator('[data-column="3"] .flat-todo-cell-value').innerText(), "-");
+  await table.getByRole("button", { name: "新待办设为今天", exact: true }).click();
+  assert.equal(await table.getByLabel("新待办日期", { exact: true }).inputValue(), "2026-11-27");
+  await activeRow.getByRole("button", { name: "设为今天 未完成事项", exact: true }).click();
+  await page.waitForFunction(() => window.lastDate?.date === "2026-11-27");
+  assert.equal(await activeRow.getByRole("button", { name: "设为今天 未完成事项", exact: true }).isDisabled(), true);
+  await activeRow.getByLabel("日期 未完成事项", { exact: true }).fill("2026-11-28");
+  await page.waitForFunction(() => window.lastDate?.date === "2026-11-28");
   await activeRow.getByLabel("日期 未完成事项", { exact: true }).fill("2026-11-27");
   await page.waitForFunction(() => window.lastDate?.date === "2026-11-27");
   await activeRow.locator('[data-column="4"]').click({ button: "right" });
@@ -157,6 +164,7 @@ try {
   assert.equal(await page.getByRole("menu", { name: "行操作" }).count(), 0);
   assert.equal(await page.evaluate(() => document.activeElement.dataset.column), "4");
   await page.evaluate(() => window.setReadOnly(true));
+  assert.equal(await activeRow.getByRole("button", { name: "设为今天 未完成事项", exact: true }).isDisabled(), true);
   assert.equal(await dragHandle.evaluate(el => getComputedStyle(el).cursor === "grab"), false);
   await activeRow.locator('[data-column="4"]').click({ button: "right" });
   assert.equal(await page.getByRole("menuitem", { name: "删除行", exact: true }).isDisabled(), true);

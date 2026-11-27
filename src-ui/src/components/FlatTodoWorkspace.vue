@@ -77,7 +77,7 @@ let originalRows: Element[] = [];
 const sorting = ref(false);
 const sortSaving = ref(false);
 const canSort = computed(() => props.active && !props.readOnly && status.value === "open" && !sortSaving.value && !creating.value && !busy.size && !editingTask.value && store.workspaceLoaded);
-const columnWidths = ref([68, 140, 116, 180, 360, 106, 96, 100]);
+const columnWidths = ref([68, 166, 116, 180, 360, 106, 96, 100]);
 const contextMenu = ref<{ task: Task; left: number; top: number }>();
 const menuElement = ref<HTMLElement>();
 const insertCount = ref(1);
@@ -329,6 +329,14 @@ async function menuCopy() {
   } catch {
     menuError.value = "复制失败，请重试";
   }
+}
+
+function openDatePicker(event: MouseEvent) {
+  const input = (event.currentTarget as HTMLElement).parentElement?.querySelector<HTMLInputElement>('input[type="date"]');
+  if (!input || input.disabled) return;
+  input.focus();
+  if (input.showPicker) input.showPicker();
+  else input.click();
 }
 
 async function changeDate(row: FlatTodoRow, event: Event) {
@@ -849,6 +857,15 @@ function blurOnEnter(event: KeyboardEvent) {
           <tr v-if="status === 'open'" class="flat-todo-create">
             <td class="flat-todo-row-number"><Plus :size="16" /></td>
             <td class="flat-todo-date-cell">
+              <div class="flat-todo-date-control">
+              <button
+                type="button"
+                class="flat-todo-date-picker-button"
+                aria-label="选择新待办日期"
+                title="选择日期"
+                :disabled="readOnly || creating"
+                @click="openDatePicker"
+              ><CalendarDays :size="15" /></button>
               <input
                 v-model="createDate"
                 type="date"
@@ -856,6 +873,15 @@ function blurOnEnter(event: KeyboardEvent) {
                 aria-label="新待办日期"
                 :disabled="readOnly || creating"
               />
+              <button
+                type="button"
+                class="flat-todo-today-button"
+                aria-label="新待办设为今天"
+                title="设为今天"
+                :disabled="readOnly || creating || !store.workspaceToday"
+                @click="createDate = store.workspaceToday"
+              >今</button>
+              </div>
             </td>
             <td>
               <select
@@ -961,6 +987,15 @@ function blurOnEnter(event: KeyboardEvent) {
               />
             </td>
             <td tabindex="0" data-column="1" class="flat-todo-date-cell">
+              <div class="flat-todo-date-control">
+              <button
+                type="button"
+                class="flat-todo-date-picker-button"
+                :aria-label="'选择日期 ' + row.task.title"
+                title="选择日期"
+                :disabled="readOnly || busy.has(row.task.id)"
+                @click="openDatePicker"
+              ><CalendarDays :size="15" /></button>
               <input
                 type="date"
                 :value="row.date || ''"
@@ -970,6 +1005,15 @@ function blurOnEnter(event: KeyboardEvent) {
                 title="设为今天加入今日，留空待执行"
                 @change="changeDate(row, $event)"
               />
+              <button
+                type="button"
+                class="flat-todo-today-button"
+                :aria-label="'设为今天 ' + row.task.title"
+                :title="row.date === store.workspaceToday ? '已设为今天' : '设为今天'"
+                :disabled="readOnly || busy.has(row.task.id) || !store.workspaceToday || row.date === store.workspaceToday"
+                @click="run(row.task, () => store.setFlatTaskDate(row.task, store.workspaceToday))"
+              >今</button>
+              </div>
             </td>
             <td tabindex="0" data-column="2">
               <span
@@ -1399,22 +1443,53 @@ function blurOnEnter(event: KeyboardEvent) {
   resize: vertical;
   line-height: 1.7;
 }
+.flat-todo-date-control {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
 .flat-todo-date-cell input {
+  flex: 1;
   width: 100%;
   padding: 4px 0;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
+.flat-todo-date-control .flat-todo-today-button,
+.flat-todo-date-control .flat-todo-date-picker-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 24px;
+  height: 24px;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--text);
+  opacity: 0.35;
+}
+.flat-todo-date-cell:hover .flat-todo-today-button,
+.flat-todo-date-control:focus-within .flat-todo-today-button,
+.flat-todo-date-cell:hover .flat-todo-date-picker-button,
+.flat-todo-date-control:focus-within .flat-todo-date-picker-button {
+  opacity: 1;
+}
+.flat-todo-date-control .flat-todo-today-button:hover:enabled,
+.flat-todo-date-control .flat-todo-date-picker-button:hover:enabled {
+  background: var(--surface-hover);
+}
+.flat-todo-date-control .flat-todo-today-button:focus-visible,
+.flat-todo-date-control .flat-todo-date-picker-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
 .flat-todo-date-cell input[data-empty="true"]:not(:focus)::-webkit-datetime-edit {
   color: transparent;
 }
 .flat-todo-date-cell input::-webkit-calendar-picker-indicator {
-  opacity: 0.35;
-  cursor: pointer;
-}
-.flat-todo-date-cell:hover input::-webkit-calendar-picker-indicator,
-.flat-todo-date-cell input:focus::-webkit-calendar-picker-indicator {
-  opacity: 1;
+  display: none;
 }
 .flat-todo-table tr.context-selected {
   background: color-mix(in srgb, #4c8bf5 9%, var(--panel));
