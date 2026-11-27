@@ -202,14 +202,17 @@ try {
   assert.equal(await page.evaluate(() => window.__commandCounts.time_entry_history_list ?? 0), historyAfterFirstVisit, "返回时间记录不应重复查询未失效缓存");
 
   await navButton("待办").click();
+  await page.getByRole("button", { name: "层级", exact: true }).click();
   const planCalls = await page.evaluate(() => window.__commandCounts.task_day_plan_snapshot ?? 0);
   await page.getByRole("tab", { name: /进行中/ }).click();
-  await page.waitForFunction(() => document.querySelector('[data-workbench-page="plan"] [role="tab"][aria-selected="true"]')?.textContent?.includes("进行中"));
+  await page.waitForFunction(() => document.querySelector('[data-workbench-page="plan"] .plan-task-tabs [role="tab"][aria-selected="true"]')?.textContent?.includes("进行中"));
   await navButton("今日").click();
   await page.waitForFunction(() => document.querySelector('[data-workbench-page="today"]')?.checkVisibility());
   await navButton("待办").click();
   await page.waitForFunction(() => document.querySelector('[data-workbench-page="plan"]')?.checkVisibility());
-  assert.equal(await page.locator('[data-workbench-page="plan"] [role="tab"]', { hasText: "进行中" }).getAttribute("aria-selected"), "true", "待办标签应在返回后保留");
+  assert.equal(await page.locator(".flat-todo-workspace").isVisible(), true, "待办入口应返回全部表格");
+  await page.getByRole("button", { name: "层级", exact: true }).click();
+  assert.equal(await page.locator('[data-workbench-page="plan"] [role="tab"]', { hasText: "进行中" }).getAttribute("aria-selected"), "true", "层级标签应在切换视图后保留");
   assert.equal(await page.evaluate(() => window.__commandCounts.task_day_plan_snapshot ?? 0), planCalls, "返回待办不应强制刷新今日计划");
 
   await navButton("设置").click();

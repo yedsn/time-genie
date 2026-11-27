@@ -1048,9 +1048,9 @@ export async function listTasks(subjectId?: string, plannedDate?: string, dailyE
   });
 }
 
-export async function listCompletedTaskPage(subjectId: string, page = 1, pageSize = 20): Promise<CompletedTaskPageResult> {
+export async function listCompletedTaskPage(subjectId?: string, page = 1, pageSize = 20, query?: string): Promise<CompletedTaskPageResult> {
   return await invoke<CompletedTaskPageResult>("task_list_completed_page", {
-    request: { subjectId, page, pageSize },
+    request: { subjectId, page, pageSize, query },
   });
 }
 
@@ -1083,6 +1083,7 @@ export async function createQuickTask(request: {
 }
 
 export async function createTask(request: {
+  clientTaskId?: string;
   subjectId: string;
   parentId?: string;
   dayInstanceDate?: string;
@@ -1094,7 +1095,8 @@ export async function createTask(request: {
   projectName?: string;
   solutionName?: string;
 }): Promise<TaskRecord> {
-  const result = await invoke<TaskRecord>("task_create", { request });
+  const { clientTaskId, ...fields } = request;
+  const result = await invoke<TaskRecord>("task_create", { request: fields, clientTaskId });
   await notifyWorkDataChanged(workDataChangeDomainsForMutation("task"), "task-create");
   return result;
 }
@@ -1113,6 +1115,12 @@ export async function updateTask(request: {
 }): Promise<TaskRecord> {
   const result = await invoke<TaskRecord>("task_update", { request });
   await notifyWorkDataChanged(workDataChangeDomainsForMutation("task"), "task-update");
+  return result;
+}
+
+export async function setTaskTableDate(request: { id: string; expectedVersion: number; date?: string; todayDate: string }): Promise<TaskRecord> {
+  const result = await invoke<TaskRecord>("task_table_date_set", { request });
+  await notifyWorkDataChanged(workDataChangeDomainsForMutation("task"), "task-table-date");
   return result;
 }
 

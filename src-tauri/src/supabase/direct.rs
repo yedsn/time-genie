@@ -97,17 +97,20 @@ pub fn direct_cloud_completed_tasks(
     request: DirectCloudCompletedTasksQuery,
 ) -> Result<DirectCloudCompletedTasksResponse, String> {
     let context = direct_cloud_read_context(database)?;
-    direct_cloud_query(
-        database,
-        "direct_cloud_completed_tasks",
-        &context,
-        json!({
-            "p_subject_id": request.subject_id,
-            "p_cursor_completed_at": request.cursor_completed_at,
-            "p_cursor_id": request.cursor_id,
-            "p_limit": request.limit.unwrap_or(20).clamp(1,100),
-        }),
-    )
+    let query = request.query.as_deref().unwrap_or("").trim();
+    let mut arguments = json!({
+        "p_subject_id": request.subject_id,
+        "p_cursor_completed_at": request.cursor_completed_at,
+        "p_cursor_id": request.cursor_id,
+        "p_limit": request.limit.unwrap_or(20).clamp(1,100),
+    });
+    let rpc = if query.is_empty() {
+        "direct_cloud_completed_tasks"
+    } else {
+        arguments["p_query"] = json!(query);
+        "direct_cloud_completed_tasks_search"
+    };
+    direct_cloud_query(database, rpc, &context, arguments)
 }
 
 pub fn direct_cloud_task_detail(

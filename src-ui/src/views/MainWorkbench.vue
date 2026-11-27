@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, h, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { open } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, CalendarDays, CheckCircle2, Clock3, Copy, Database, FileText, Folder, Home, Keyboard, LoaderCircle, Minus, Pencil, Plus, RefreshCw, Save, Settings, Square, UserRound, X } from "lucide-vue-next";
+import { AlertTriangle, CalendarDays, CheckCircle2, Clock3, Copy, Database, FileText, Folder, Home, Keyboard, LoaderCircle, Minus, Pencil, Plus, RefreshCw, Save, Settings, Square, UserRound, X, Table2, ListTree } from "lucide-vue-next";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useWorkdayStore, type Task } from "../store";
 import { checkAppUpdate, clearCloudReadCache, closeMainWindow, confirmDailyReportImport, configureCloud, downloadAndInstallUpdate, executeSeaTableTaskSync, getCloudSession, getSettings, getStorageMode, isMainWindowMaximized, listCloudDevices, listTodayTasks, minimizeMainWindow, onAppUpdateEvent, onCloudSyncStateChanged, onCurrentWindowResized, onNavigatePage, onOpenTimerTaskSelection, onShortcutsChanged, onTimerFactFollowed, onTrayCheckUpdate, prepareDirectCloudForceRefresh, previewDailyReportImport, previewSeaTableTaskSync, previewStorageMigration, probeCloudProject, registerCloudDevice, replaceCloudWithStagedLocalData, replaceLocalWithCloudDataCopy, restartApp, retryFailedSeaTableSync, revokeCloudDevice, setCloudStorageMode, setIntegrationSecret, setLocalStorageMode, signInCloud, signOutAllCloudDevices, signOutCloud, stageLocalDataCopyToCloud, testSeaTableConnection, toggleMainWindowMaximize, updateIntegrationConfig, updateSetting, type AppUpdateCheckResult, type AppUpdateEventPayload, type CloudDevice, type CloudProjectProbe, type CloudSessionSnapshot, type DailyReportImportPreviewItem, type DailyReportImportPreviewResult, type DailyReportImportTargetKind, type SeaTableSyncPreview, type SeaTableSyncResult, type SettingsSnapshot, type StorageMigrationPreview, type StorageModeSnapshot } from "../services/tauri";
 import PlanListEditor from "../components/PlanListEditor.vue";
+import FlatTodoWorkspace from "../components/FlatTodoWorkspace.vue";
 import CompletedTaskHistory from "../components/CompletedTaskHistory.vue";
 import GlobalTimerBar from "../components/GlobalTimerBar.vue";
 import UnassignedTimeIndicator from "../components/UnassignedTimeIndicator.vue";
@@ -26,6 +27,43 @@ import { setHoverNavigationEnabled } from "../services/hoverNavigation";
 import { recordWorkbenchNavigationMetric } from "../services/workbenchNavigationMetrics";
 
 const store = useWorkdayStore();
+const planView = ref<"table" | "tree">("table");
+const tableSubjectId = ref("");
+const tableResetKey = ref(0);
+const activePlanSubjectId = computed(() => planView.value === "tree" ? store.selectedSubjectId : tableSubjectId.value);
+
+function openWorkbenchPage(page: string) {
+  if (page === "plan") {
+    planView.value = "table";
+    tableSubjectId.value = "";
+    tableResetKey.value++;
+    store.activePage = "plan";
+    return;
+  }
+  store.selectPage(page);
+}
+
+function openPlanSubject(subjectId: string) {
+  if (planView.value === "tree") {
+    store.selectSubject(subjectId);
+    return;
+  }
+  tableSubjectId.value = subjectId;
+  store.activePage = "plan";
+}
+
+function setPlanView(view: "table" | "tree") {
+  if (view === planView.value) return;
+  planView.value = view;
+  if (view === "tree") {
+    if (tableSubjectId.value && tableSubjectId.value !== store.selectedSubjectId) store.selectSubject(tableSubjectId.value);
+    else void store.selectPlanTaskTab(store.planTaskTab);
+  }
+}
+
+watch(() => store.subjects.map((subject) => subject.id), (ids) => {
+  if (!ids.includes(tableSubjectId.value)) tableSubjectId.value = "";
+});
 type AsyncSectionModule = { default: object };
 function cachedSectionLoader(name: string, factory: () => Promise<AsyncSectionModule>) {
   let modulePromise: Promise<AsyncSectionModule> | undefined;
@@ -949,7 +987,7 @@ onMounted(async () => {
     windowMaximized.value = maximized;
   });
   unlistenNavigatePage = await onNavigatePage((page) => {
-    if (pages.some((item) => item.id === page)) store.activePage = page;
+    if (pages.some((item) => item.id === page)) openWorkbenchPage(page);
   });
   unlistenOpenTimerTaskSelection = await onOpenTimerTaskSelection(() => openTimerTaskDialog());
   unlistenCloudSyncState = await onCloudSyncStateChanged((state) => {
@@ -1418,6 +1456,7 @@ async function startTimerForTask(taskId: string) {
 }
 
 async function goToPlanFromTimerDialog(subjectId: string) {
+  planView.value = "tree";
   if (subjectId && subjectId !== store.selectedSubjectId) await store.selectSubject(subjectId);
   store.activePage = "plan";
 }
@@ -1658,7 +1697,7 @@ async function handleCompletedTaskDelete(task: Task) {
       </div>
       <nav class="nav-list">
         <template v-for="page in pages" :key="page.id">
-          <button v-hover-switch :class="{ active: store.activePage === page.id }" :aria-current="store.activePage === page.id ? 'page' : undefined" @pointerenter="preloadPage(page.id)" @click="store.selectPage(page.id)">
+          <button v-hover-switch :class="{ active: store.activePage === page.id }" :aria-current="store.activePage === page.id ? 'page' : undefined" @pointerenter="preloadPage(page.id)" @click="openWorkbenchPage(page.id)">
             <component :is="page.icon" :size="17" />
             <span>{{ page.label }}</span>
             <i v-if="page.id === 'settings' && storageState?.mode === 'cloud' && cloudSaveNeedsAttention" :class="['nav-sync-indicator', { conflict: cloudSyncAttentionLevel === 'critical' }]" :title="cloudSyncLabel"></i>
@@ -1668,9 +1707,9 @@ async function handleCompletedTaskDelete(task: Task) {
               v-for="subject in store.subjects"
               :key="subject.id"
               class="subject-nav-row"
-              :class="{ active: store.activePage === 'plan' && store.selectedSubjectId === subject.id }"
+              :class="{ active: store.activePage === 'plan' && activePlanSubjectId === subject.id }"
             >
-              <button v-hover-switch class="subject-select-button" type="button" :title="subject.name" :aria-current="store.activePage === 'plan' && store.selectedSubjectId === subject.id ? 'page' : undefined" @click="store.selectSubject(subject.id)">
+              <button v-hover-switch class="subject-select-button" type="button" :title="subject.name" :aria-current="store.activePage === 'plan' && activePlanSubjectId === subject.id ? 'page' : undefined" @click="openPlanSubject(subject.id)">
                 <Folder :size="13" />
                 <span>{{ subject.name }}</span>
                 <small>{{ subjectTaskCount(subject.id) }}</small>
@@ -1689,10 +1728,14 @@ async function handleCompletedTaskDelete(task: Task) {
     </aside>
 
     <section class="content-shell">
-      <header class="topbar">
+      <header class="topbar" :class="{ 'has-plan-view': store.activePage === 'plan' }">
         <div class="topbar-title">
           <p class="eyebrow">{{ todayEyebrow }}</p>
           <h1>{{ pages.find((page) => page.id === store.activePage)?.label }}工作台</h1>
+        </div>
+        <div v-if="store.activePage === 'plan'" class="plan-view-switch" role="group" aria-label="待办视图">
+          <button type="button" title="表格视图" aria-label="表格" :aria-pressed="planView === 'table'" @click="setPlanView('table')"><Table2 :size="17" /></button>
+          <button type="button" title="层级视图" aria-label="层级" :aria-pressed="planView === 'tree'" @click="setPlanView('tree')"><ListTree :size="17" /></button>
         </div>
         <fieldset class="topbar-tools readonly-fieldset" :disabled="cloudBusinessReadOnly" :title="cloudBusinessReadOnly ? cloudReadOnlyReason : undefined">
           <UnassignedTimeIndicator />
@@ -1702,19 +1745,29 @@ async function handleCompletedTaskDelete(task: Task) {
 
       <div ref="contentScrollRef" class="content-scroll" @scroll="handleSettingsScroll">
         <div v-if="cloudBusinessReadOnly && store.activePage !== 'settings'" class="cloud-sync-banner offline workspace-readonly-banner"><AlertTriangle :size="16" /><div><strong>{{ storageState?.cacheSource ? '当前显示只读缓存' : '当前页面只读' }}</strong><span>{{ cloudReadOnlyReason }}{{ storageState?.cacheFetchedAt ? ` · 缓存更新于 ${formatSyncTime(storageState.cacheFetchedAt)}` : storageState?.lastSyncedAt ? ` · 最近刷新 ${formatSyncTime(storageState.lastSyncedAt)}` : '' }}</span></div><button class="secondary-button compact" type="button" @click="openCloudStorageSettings">查看云端状态</button></div>
-        <fieldset class="workspace-readonly-fieldset readonly-fieldset" :disabled="cloudBusinessReadOnly && store.activePage !== 'settings'">
+        <fieldset class="workspace-readonly-fieldset readonly-fieldset" :disabled="cloudBusinessReadOnly && store.activePage !== 'settings' && !(store.activePage === 'plan' && planView === 'table')">
         <TodayOverviewWorkspace
           v-if="visitedPages.has('today')"
           v-show="store.activePage === 'today'"
           :class="['workbench-page', { 'first-entry': enteringPages.has('today') }]"
           data-workbench-page="today"
           @open-timer="openTimerTaskDialog"
-          @open-plan="store.activePage = 'plan'"
+          @open-plan="openWorkbenchPage('plan')"
           @import-daily-report="openDailyReportFromToday"
           @resolve-unassigned="store.promptUnassignedResolution(true)"
         />
 
       <section v-if="visitedPages.has('plan')" v-show="store.activePage === 'plan'" :class="['plan-edit-layout', 'workbench-page', { 'first-entry': enteringPages.has('plan') }]" data-workbench-page="plan">
+        <FlatTodoWorkspace
+          v-show="planView === 'table'"
+          :active="store.activePage === 'plan' && planView === 'table'"
+          :subject-id="tableSubjectId"
+          :read-only="cloudBusinessReadOnly"
+          :reset-key="tableResetKey"
+          @filter-subject="openPlanSubject"
+          @add-subject="openSubjectDialog"
+        />
+        <template v-if="planView === 'tree'">
         <div class="plan-task-tabs" role="tablist" aria-label="事项状态">
           <button v-hover-switch type="button" role="tab" :aria-selected="store.planTaskTab === 'today'" :class="{ active: store.planTaskTab === 'today' }" @click="store.selectPlanTaskTab('today')">
             <span>今日</span><strong>{{ store.todayPlanTasks.filter((task) => task.subjectId === store.selectedSubjectId && task.todayMember).length }}</strong>
@@ -1827,6 +1880,7 @@ async function handleCompletedTaskDelete(task: Task) {
           @save="handleCompletedTaskSave"
           @delete="handleCompletedTaskDelete"
         />
+        </template>
       </section>
 
       <TimeTrackingWorkspace

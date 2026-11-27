@@ -67,6 +67,7 @@ import {
   stopTimerRecord,
   notifyTimerStopConfirmation,
   updateTask as updateTaskRecord,
+  setTaskTableDate,
   updateTodayRecurringTask,
   updateTimeEntry,
   updateTimeEntryDisposition,
@@ -160,6 +161,7 @@ export type Task = {
   occurrenceOrigin?: "scheduled" | "manual";
   occurrenceVersion?: number;
   quickCreate?: boolean;
+  clientCreateId?: string;
   createPreviousSiblingId?: string;
   createNextSiblingId?: string;
 };
@@ -358,6 +360,7 @@ export const useWorkdayStore = defineStore("workday", () => {
     }
   });
   const taskSubmissionCoordinator = new TaskSubmissionCoordinator<TaskSaveSnapshot, string | false>(250);
+  const flatCreatedTaskIds = new Map<string, string>();
   const todaySaveRefreshPromises = new WeakMap<Promise<string | false>, Promise<string | false>>();
   const todaySaveRefreshByTaskId = new Map<string, Promise<string | false>>();
   const workspaceLoaded = ref(false);
@@ -465,6 +468,7 @@ export const useWorkdayStore = defineStore("workday", () => {
   }
 
   function clearCloudBusinessMemory() {
+    flatCreatedTaskIds.clear();
     queryCoordinator.clear();
     subjects.splice(0, subjects.length);
     tasks.splice(0, tasks.length);
@@ -1645,6 +1649,7 @@ export const useWorkdayStore = defineStore("workday", () => {
           ? createPositionedTask
           : createTaskRecord;
       let created = await create({
+        ...(task.clientCreateId ? { clientTaskId: task.clientCreateId } : {}),
         subjectId: snapshot.subjectId,
         parentId: snapshot.parentId,
         title: snapshot.title,
@@ -1658,10 +1663,9 @@ export const useWorkdayStore = defineStore("workday", () => {
           nextSiblingId: snapshot.nextSiblingId,
         }),
       });
-      if (snapshot.priority !== "normal" && created.priority !== snapshot.priority) {
-        created = await updateTaskRecord({ id: created.id, expectedVersion: created.version, priority: snapshot.priority });
-      }
       const oldId = task.id;
+      const clientCreateId = task.clientCreateId;
+      if (clientCreateId) flatCreatedTaskIds.set(oldId, created.id);
       context.rebindTaskId(created.id);
       selectedTaskId.value = applyCreatedTask({
         tasks,
@@ -1669,6 +1673,10 @@ export const useWorkdayStore = defineStore("workday", () => {
         authoritative: toUiTask(taskRecordWithLatestDraft(created, task, snapshot)),
         selectedTaskId: selectedTaskId.value,
       });
+      if (snapshot.priority !== "normal" && created.priority !== snapshot.priority) {
+        created = await updateTaskRecord({ id: created.id, expectedVersion: created.version, priority: snapshot.priority });
+        replaceTask(created);
+      }
       if (snapshot.todayEstimateMinutes) {
         const estimate = await setTaskDailyEstimate(created.id, todayDate, snapshot.todayEstimateMinutes);
         applyDailyEstimate(created.id, estimate.estimateMinutes, estimate.version);
@@ -1689,6 +1697,112 @@ export const useWorkdayStore = defineStore("workday", () => {
     replaceTask(taskRecordWithLatestDraft(updated, tasks.find((item) => item.id === task.id), snapshot));
     markDerivedDomainsStale(["tasks"]);
     return task.id;
+  }
+
+  async function saveFlatTask(task: Task, patch: { title?: string; priority?: Task["priority"]; note?: string | null }, applyToFuture = false) {
+    if (patch.title !== undefined && !patch.title.trim()) throw new Error("事项名称不能为空");
+    await flushTaskSubmission(task.id);
+    const source = applyToFuture && task.dayInstanceSourceTaskId
+      ? tasks.find((candidate) => candidate.id === task.dayInstanceSourceTaskId)
+      : undefined;
+    if (source?.recurrence && patch.title !== undefined) {
+      const result = await updateTodayRecurringTask({
+        instanceId: task.id, instanceExpectedVersion: task.version,
+        sourceExpectedVersion: source.version, title: patch.title.trim(),
+      });
+      replaceTodayTask(result.instance);
+      replaceTask(result.source);
+    } else {
+      const updated = await updateTaskRecord({ id: task.id, expectedVersion: task.version, ...patch });
+      replaceTask(updated);
+    }
+    markDerivedDomainsStale(["tasks"]);
+  }
+
+  async function createFlatTask(draftId: string, title: string, subjectId: string, parentId?: string) {
+    if (!title.trim()) throw new Error("事项名称不能为空");
+    if (!subjects.some((subject) => subject.id === subjectId)) throw new Error("所选主体不存在");
+    const task = tasks.find((item) => item.id === (flatCreatedTaskIds.get(draftId) ?? draftId));
+    if (!task) throw new Error("新事项归属已变化，请重新选择主体");
+    if (task.subjectId !== subjectId) throw new Error("新事项归属已变化，请重新选择主体");
+    if (task.version > 0) {
+      flatCreatedTaskIds.delete(draftId);
+      return task.id;
+    }
+    task.clientCreateId ??= crypto.randomUUID();
+    if (parentId) {
+      const parent = tasks.find((item) => item.id === parentId);
+      if (!parent || !canAcceptInlineTimerChild(parent, subjectId)) throw new Error("所选父项无法添加子项");
+    }
+    task.title = title.trim();
+    task.parentId = parentId;
+    const saved = await saveTask(task.id);
+    if (!saved) throw new Error("事项保存失败");
+    flatCreatedTaskIds.delete(draftId);
+    return saved;
+  }
+
+  async function toggleFlatTask(task: Task) {
+    if (task.dayInstanceDate) {
+      const updated = await setTaskCompleted(task.id, task.version, task.status !== "done");
+      replaceTodayTask(updated);
+    } else {
+      await commitTaskToggle(task);
+    }
+    markDerivedDomainsStale(["tasks"]);
+    await loadWorkspaceData(true);
+  }
+
+  async function addFlatTaskToToday(task: Task) {
+    await addTasksToToday([task.id]);
+    await loadWorkspaceData(true);
+  }
+
+  async function setFlatTaskDate(task: Task, date?: string) {
+    const todayDate = await ensureWorkspaceCalendar();
+    replaceTask(await setTaskTableDate({ id: task.id, expectedVersion: task.version, date, todayDate }));
+    markDerivedDomainsStale(["tasks"]);
+    await loadWorkspaceData(true);
+    if (todayPlanSubjectId.value === task.subjectId) await loadTodayPlan(task.subjectId, true);
+  }
+
+  async function deleteFlatTask(task: Task) {
+    await deleteTaskSubtree(task.id, task.version);
+    markDerivedDomainsStale(["tasks"]);
+    await loadWorkspaceData(true);
+    if (todayPlanSubjectId.value === task.subjectId) await loadTodayPlan(task.subjectId, true);
+  }
+
+  async function reorderFlatTask(task: Task, previousSiblingId?: string, nextSiblingId?: string) {
+    await flushTaskSubmission(task.id);
+    replaceTask(await moveTaskRecord({ id: task.id, expectedVersion: task.version, parentId: task.parentId, previousSiblingId, nextSiblingId }));
+    markDerivedDomainsStale(["tasks"]);
+    await loadWorkspaceData(true);
+    if (todayPlanSubjectId.value === task.subjectId) await loadTodayPlan(task.subjectId, true);
+  }
+
+  async function insertFlatTaskRows(task: Task, placement: "before" | "after", count = 1, duplicate = false) {
+    let target = task;
+    let firstId = "";
+    for (let index = 0; index < count; index++) {
+      const source = target.dayInstanceDate ? todayTasks : tasks;
+      const siblings = source.filter((item) => item.subjectId === target.subjectId && item.parentId === target.parentId && item.dayInstanceDate === target.dayInstanceDate).sort((left, right) => left.sortOrder - right.sortOrder);
+      const position = siblings.findIndex((item) => item.id === target.id);
+      const previousSiblingId = placement === "after" ? target.id : siblings[position - 1]?.id;
+      const nextSiblingId = placement === "before" ? target.id : siblings[position + 1]?.id;
+      let created = await createPositionedTask({ subjectId: target.subjectId, parentId: target.parentId, dayInstanceDate: target.dayInstanceDate, title: duplicate ? task.title : "新待办", note: duplicate ? task.note : undefined, plannedDate: duplicate ? task.planDate : undefined, estimateMinutes: duplicate ? task.estimate : undefined, projectName: task.project, previousSiblingId, nextSiblingId });
+      if (duplicate && task.priority !== created.priority) created = await updateTaskRecord({ id: created.id, expectedVersion: created.version, priority: task.priority });
+      replaceTask(created);
+      firstId ||= created.id;
+      if (duplicate && !created.dayInstanceDate) {
+        const date = todayTasks.some((item) => item.dayInstanceSourceTaskId === task.id && item.todayMember) ? workspaceToday.value : task.planDate;
+        if (date) await setFlatTaskDate(toUiTask(created), date);
+      }
+      target = toUiTask(created);
+    }
+    markDerivedDomainsStale(["tasks"]);
+    await loadWorkspaceData(true);
+    return firstId;
   }
 
   function saveTask(taskId: string): Promise<string | false> {
@@ -3104,6 +3218,7 @@ export const useWorkdayStore = defineStore("workday", () => {
   }
 
   return {
+    saveFlatTask, createFlatTask, toggleFlatTask, addFlatTaskToToday, setFlatTaskDate, deleteFlatTask, insertFlatTaskRows, reorderFlatTask,
     activePage, subjects, selectedSubjectId, selectedSubject, selectedSubjectTasks, tasks, todayTasks, todayPlanTasks, todayPlanLoading, todayPlanSubjectId, todayPlanError, visibleTasks, statusColors, entries, timeHistoryGroups, timeHistoryPage, timeHistoryTotalDays, timeHistoryTotalPages, timeHistoryLoading, timeHistoryRevision, reports, reportTotal, reportTypeCounts, reportHasMore, reportsLoading, reportsLoadingMore, reportsError, todayOverview, todayOverviewLoading, todayOverviewSubjectId, todayOverviewSubject, selectedTaskId, selectedEntryId, selectedEntry, runningEntry, timerStopConfirmationEntryId, timerStopConfirmationEntry, timerStopConfirmationSlices, timerStopConfirmation,
     planTaskTab, completedTasks, completedTasksSubjectId, completedTasksPage, completedTasksPageSize, completedTasksTotal, completedTasksTotalPages, completedTasksLoading, completedTasksError, completedTasksStale,
     workspaceTimezone, workspaceToday, workspaceDayStartAt, workspaceDayEndAt, refreshWorkspaceCalendar,

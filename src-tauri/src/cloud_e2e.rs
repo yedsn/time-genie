@@ -361,6 +361,7 @@ fn real_supabase_direct_v2_two_device_flow() {
             solution_name: None,
         },
         "manual",
+        None,
     )
     .unwrap();
     let tasks_b = supabase::direct_cloud_task_list_for_command(

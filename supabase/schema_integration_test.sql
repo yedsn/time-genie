@@ -6691,6 +6691,22 @@ begin
      or (completed_page_two->'data'->>'hasMore')::boolean then
     raise exception 'direct completed task cursor pagination is invalid: % / %',completed_page_one,completed_page_two;
   end if;
+  task_list_value:=timegenie.direct_cloud_completed_tasks_search(
+    '20000000-0000-0000-0000-00000000000a','30000000-0000-0000-0000-00000000000a',1,
+    null,null,null,20,completed_page_two->'data'->'tasks'->0->>'title'
+  );
+  if (task_list_value->'data'->>'total')::integer<1
+     or not exists(select 1 from jsonb_array_elements(task_list_value->'data'->'tasks') item
+       where item->>'id'=completed_page_two->'data'->'tasks'->0->>'id') then
+    raise exception 'completed search must filter before pagination: %',task_list_value;
+  end if;
+  task_list_value:=timegenie.direct_cloud_completed_tasks_search(
+    '20000000-0000-0000-0000-00000000000a','30000000-0000-0000-0000-00000000000a',1,
+    null,null,null,20,'%_'
+  );
+  if (task_list_value->'data'->>'total')::integer<>0 then
+    raise exception 'completed search must treat wildcard characters literally: %',task_list_value;
+  end if;
   today_plan_value:=timegenie.direct_cloud_today_plan(
     '20000000-0000-0000-0000-00000000000a','30000000-0000-0000-0000-00000000000a',
     '51000000-0000-0000-0000-0000000000a1',expected_work_date::date,1
@@ -8593,3 +8609,4 @@ rollback;
 -- Restore the deployed standalone-instance guard before current-report tests.
 \ir 20261025_timegenie_standalone_day_instance_guard.sql
 \ir daily_report_todo_lists_test.sql
+\ir table_task_date_test.sql

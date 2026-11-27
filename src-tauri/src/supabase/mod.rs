@@ -657,6 +657,7 @@ pub struct DirectCloudTaskQuery {
 #[serde(rename_all = "camelCase")]
 pub struct DirectCloudCompletedTasksQuery {
     pub subject_id: Option<String>,
+    pub query: Option<String>,
     pub cursor_completed_at: Option<String>,
     pub cursor_id: Option<String>,
     pub limit: Option<i64>,
@@ -1076,22 +1077,30 @@ pub fn direct_cloud_task_list_for_command(
             .ok_or_else(|| "VALIDATION_ERROR: 今日事项筛选缺少日期".to_string())?;
         let mut tasks = Vec::new();
         if let Some(subject_id) = request.subject_id {
-            let mut response = direct_cloud_today_plan(database, subject_id, work_date)?;
-            direct_cloud_enrich_today_plan_data(&mut response.data);
-            tasks.extend(response.data.contexts.into_iter().map(Into::into));
-            tasks.extend(response.data.members.into_iter().map(Into::into));
+            let snapshot = direct_cloud_day_plan_snapshot_for_command(
+                database,
+                crate::today_plans::TaskDayPlanSnapshotRequest {
+                    subject_id,
+                    work_date,
+                },
+            )?;
             return Ok(crate::tasks::TaskListResult {
-                tasks,
-                revision: response.metadata.change_seq,
+                tasks: snapshot.tasks,
+                revision: snapshot.revision,
             });
         }
         let bootstrap = direct_cloud_workbench_bootstrap(database)?;
-        let revision = bootstrap.metadata.change_seq;
+        let mut revision = bootstrap.metadata.change_seq;
         for subject in bootstrap.data.subjects {
-            let mut response = direct_cloud_today_plan(database, subject.id, work_date.clone())?;
-            direct_cloud_enrich_today_plan_data(&mut response.data);
-            tasks.extend(response.data.contexts.into_iter().map(Into::into));
-            tasks.extend(response.data.members.into_iter().map(Into::into));
+            let snapshot = direct_cloud_day_plan_snapshot_for_command(
+                database,
+                crate::today_plans::TaskDayPlanSnapshotRequest {
+                    subject_id: subject.id,
+                    work_date: work_date.clone(),
+                },
+            )?;
+            revision = revision.max(snapshot.revision);
+            tasks.extend(snapshot.tasks);
         }
         return Ok(crate::tasks::TaskListResult { tasks, revision });
     }
@@ -1145,11 +1154,13 @@ pub fn direct_cloud_completed_task_page_for_command(
     let mut cursor_completed_at = None;
     let mut cursor_id = None;
     let mut response = None;
+    let mut actual_page = 1;
     for _ in 1..=page {
         let current = direct_cloud_completed_tasks(
             database,
             DirectCloudCompletedTasksQuery {
-                subject_id: Some(request.subject_id.clone()),
+                subject_id: request.subject_id.clone(),
+                query: request.query.clone(),
                 cursor_completed_at,
                 cursor_id,
                 limit: Some(page_size),
@@ -1169,13 +1180,14 @@ pub fn direct_cloud_completed_task_page_for_command(
         if cursor_id.is_none() {
             break;
         }
+        actual_page += 1;
     }
     let response =
         response.ok_or_else(|| "CLOUD_RESPONSE_INVALID: 已完成事项响应为空".to_string())?;
     let total = response.data.total;
     Ok(crate::tasks::CompletedTaskPageResult {
         tasks: response.data.tasks.into_iter().map(Into::into).collect(),
-        page,
+        page: actual_page.min(page),
         page_size,
         total,
         total_pages: if total == 0 {
@@ -1361,13 +1373,25 @@ pub fn direct_cloud_task_create_for_command(
     database: &Database,
     request: crate::tasks::TaskCreateRequest,
     source_type: &str,
+    client_task_id: Option<String>,
 ) -> Result<crate::tasks::TaskDto, String> {
+    if let Some(id) = client_task_id.as_deref() {
+        Uuid::parse_str(id)
+            .map_err(|_| "VALIDATION_ERROR: clientTaskId 必须是 UUID".to_string())?;
+    }
+    let operation_id = client_task_id.as_ref().map(|id| {
+        Uuid::new_v5(
+            &Uuid::NAMESPACE_URL,
+            format!("flat-todo-create:{id}").as_bytes(),
+        )
+        .to_string()
+    });
     let response = direct_cloud_mutation::<DirectCloudTaskMutationData>(
         database,
         "direct_cloud_task_create",
-        None,
+        operation_id,
         json!({
-            "id": Uuid::now_v7().to_string(),
+            "id": client_task_id.unwrap_or_else(|| Uuid::now_v7().to_string()),
             "subjectId": request.subject_id,
             "parentId": request.parent_id,
             "dayInstanceDate": request.day_instance_date,
@@ -1451,6 +1475,24 @@ pub fn direct_cloud_task_update_for_command(
         "direct_cloud_task_update",
         None,
         Value::Object(payload),
+    )?;
+    Ok(response.data.task.into())
+}
+
+pub fn direct_cloud_task_table_date_for_command(
+    database: &Database,
+    request: crate::tasks::TaskTableDateRequest,
+) -> Result<crate::tasks::TaskDto, String> {
+    let payload = serde_json::to_value(request).map_err(|error| error.to_string())?;
+    let operation_id = direct_timer_operation_id(
+        "direct_cloud_task_table_date_set",
+        &serde_json::to_vec(&payload).map_err(|error| error.to_string())?,
+    );
+    let response = direct_cloud_mutation::<DirectCloudTaskMutationData>(
+        database,
+        "direct_cloud_task_table_date_set",
+        Some(operation_id),
+        payload,
     )?;
     Ok(response.data.task.into())
 }
@@ -6121,6 +6163,11 @@ mod tests {
             )
         };
         let task_json = serde_json::to_value(&local_fixture.tasks[0]).unwrap();
+        let mut instance_json = task_json.clone();
+        instance_json["id"] = json!("instance-fixture");
+        instance_json["dayInstanceDate"] = json!("2026-10-22");
+        instance_json["dayInstanceKind"] = json!("member");
+        instance_json["dayInstanceSourceTaskId"] = json!(created.id);
         let server = TestHttpServer::start(vec![
             TestHttpResponse {
                 path: "/rest/v1/rpc/direct_cloud_task_list",
@@ -6156,7 +6203,10 @@ mod tests {
             TestHttpResponse {
                 path: "/rest/v1/rpc/direct_cloud_task_detail",
                 status: 200,
-                body: leak_response(json!({"task":task_json,"children":[]}), json!(["tasks"])),
+                body: leak_response(
+                    json!({"task":task_json.clone(),"children":[]}),
+                    json!(["tasks"]),
+                ),
             },
             TestHttpResponse {
                 path: "/rest/v1/rpc/direct_cloud_today_plan",
@@ -6217,6 +6267,22 @@ mod tests {
                 body: leak_response(
                     json!({"workspace":{},"settings":{},"settingVersions":{},"workDays":[],"subjectWorkSchedules":[],"integrations":[],"bindings":[]}),
                     json!(["settings", "calendar", "integrations"]),
+                ),
+            },
+            TestHttpResponse {
+                path: "/rest/v1/rpc/direct_cloud_completed_tasks_search",
+                status: 200,
+                body: leak_response(
+                    json!({"tasks":[task_json.clone()],"total":1,"hasMore":false,"nextCursor":null}),
+                    json!(["tasks"]),
+                ),
+            },
+            TestHttpResponse {
+                path: "/rest/v1/rpc/direct_cloud_today_plan",
+                status: 200,
+                body: leak_response(
+                    json!({"subjectId":subject_id,"workDate":"2026-10-22","members":[task_json.clone()],"contexts":[],"plans":[],"estimates":[],"recurrenceRules":[],"occurrences":[],"instances":[instance_json]}),
+                    json!(["tasks", "planning"]),
                 ),
             },
         ]);
@@ -6346,8 +6412,39 @@ mod tests {
             .integrations
             .is_empty());
 
+        let search_page = direct_cloud_completed_task_page_for_command(
+            &database,
+            crate::tasks::CompletedTaskPageRequest {
+                subject_id: None,
+                query: Some("固定契约".into()),
+                page: Some(2),
+                page_size: Some(20),
+            },
+        )
+        .unwrap();
+        assert_eq!(search_page.total, 1);
+        assert_eq!(search_page.page, 1);
+        assert_eq!(search_page.tasks[0].id, created.id);
+        let today = direct_cloud_task_list_for_command(
+            &database,
+            crate::tasks::TaskListRequest {
+                subject_id: Some(local_fixture.tasks[0].subject_id.clone()),
+                include_completed: Some(true),
+                planned_date: None,
+                today_date: Some("2026-10-22".into()),
+                today_only: Some(true),
+                daily_estimate_date: None,
+                query: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(today.tasks[0].id, "instance-fixture");
+        assert!(today.tasks[0].today_member);
         let requests = server.finish();
-        assert_eq!(requests.len(), 12);
+        assert_eq!(requests.len(), 14);
+        assert!(requests.iter().any(|request| request
+            .contains("direct_cloud_completed_tasks_search")
+            && request.contains("固定契约")));
         for request in requests {
             assert!(request.contains(&format!("\"p_workspace_id\":\"{cloud_workspace_id}\"")));
             assert!(request.contains(&format!("\"p_device_id\":\"{device_id}\"")));

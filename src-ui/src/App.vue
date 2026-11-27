@@ -100,6 +100,7 @@ async function catchUpCloudData() {
 
 function onKeydown(event: KeyboardEvent) {
   if (event.key !== "Escape" || event.repeat) return;
+  if ((event.target as HTMLElement | null)?.closest(".flat-todo-cell-editor, .flat-row-menu, .el-dialog, .el-message-box")) return;
   if (view.value === "hover") {
     event.preventDefault();
     void hideHoverAfterKeyboardClose();

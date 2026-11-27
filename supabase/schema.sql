@@ -3969,3 +3969,6 @@ notify pgrst, 'reload schema';
 
 -- Daily sections mirror Today instances and in-progress source tasks.
 \ir 20261103_timegenie_daily_report_todo_lists.sql
+
+\ir 20261126_timegenie_completed_task_search.sql
+\ir 20261127_timegenie_table_task_date.sql

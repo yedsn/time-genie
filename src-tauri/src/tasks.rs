@@ -56,9 +56,124 @@ pub struct TaskListResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompletedTaskPageRequest {
-    pub subject_id: String,
+    pub subject_id: Option<String>,
+    pub query: Option<String>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskTableDateRequest {
+    pub id: String,
+    pub expected_version: i64,
+    pub date: Option<String>,
+    pub today_date: String,
+}
+
+pub fn set_task_table_date(
+    database: &Database,
+    request: TaskTableDateRequest,
+) -> Result<TaskDto, String> {
+    validate_date(&request.today_date)?;
+    if let Some(date) = request.date.as_deref() {
+        validate_date(date)?;
+    }
+    let mut connection = database.open()?;
+    let workspace_id = workspace_id(&connection)?;
+    let transaction = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    let current = load_task(&transaction, &request.id)?;
+    if current.version != request.expected_version {
+        return Err("VERSION_CONFLICT: 事项已被其他窗口或设备更新".into());
+    }
+    let now = now_millis();
+    let mut dated_ids = vec![current.id.clone()];
+    if let Some(instance_date) = current.day_instance_date.as_deref() {
+        if request.date.as_deref() == Some(instance_date) {
+            return Ok(current);
+        }
+        let descendants = {
+            let mut statement = transaction.prepare("WITH RECURSIVE subtree(id) AS (SELECT id FROM tasks WHERE id=?1 AND workspace_id=?2 AND deleted_at IS NULL UNION ALL SELECT child.id FROM tasks child JOIN subtree parent ON child.parent_id=parent.id WHERE child.workspace_id=?2 AND child.deleted_at IS NULL) SELECT id FROM subtree").map_err(|error| error.to_string())?;
+            let result = statement
+                .query_map(params![current.id, workspace_id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|error| error.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
+            result
+        };
+        dated_ids.clear();
+        for id in descendants {
+            let item = load_task(&transaction, &id)?;
+            if item.day_instance_kind.as_deref() == Some("member") {
+                dated_ids.push(id.clone());
+            }
+            let source_id = item.day_instance_source_task_id.as_deref().unwrap_or(&id);
+            transaction.execute("INSERT INTO task_day_plans(workspace_id,task_id,work_date,state,created_at,updated_at,version) VALUES(?1,?2,?3,'excluded',?4,?4,1) ON CONFLICT(task_id,work_date) DO UPDATE SET state='excluded',instance_task_id=NULL,updated_at=excluded.updated_at,version=task_day_plans.version+1", params![workspace_id, source_id, instance_date, now]).map_err(|error| error.to_string())?;
+            transaction.execute("UPDATE tasks SET day_instance_date=NULL,day_instance_kind=NULL,day_instance_source_task_id=NULL,parent_id=CASE WHEN id=?1 THEN NULL ELSE parent_id END,planned_date=?2,updated_at=?3,version=version+1 WHERE id=?4 AND workspace_id=?5", params![current.id, request.date, now, id, workspace_id]).map_err(|error| error.to_string())?;
+        }
+        if let Some(parent_id) = current.parent_id.as_deref() {
+            let empty_context: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM tasks parent WHERE parent.workspace_id=?1 AND parent.id=?2 AND parent.day_instance_kind='context' AND parent.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM tasks child WHERE child.workspace_id=?1 AND child.parent_id=parent.id AND child.deleted_at IS NULL))", params![workspace_id, parent_id], |row| row.get(0)).map_err(|error| error.to_string())?;
+            if empty_context {
+                crate::today_plans::archive_day_instance_subtree_in_transaction(
+                    &transaction,
+                    &workspace_id,
+                    parent_id,
+                    instance_date,
+                    now,
+                    None,
+                )?;
+            }
+        }
+    } else {
+        let mut old_dates = vec![request.today_date.clone()];
+        if let Some(date) = current.planned_date.as_ref() {
+            if !old_dates.contains(date) {
+                old_dates.push(date.clone());
+            }
+        }
+        for date in old_dates {
+            if request.date.as_deref() == Some(date.as_str()) {
+                continue;
+            }
+            let version: Option<i64> = transaction.query_row("SELECT version FROM task_day_plans WHERE workspace_id=?1 AND task_id=?2 AND work_date=?3", params![workspace_id, current.id, date], |row| row.get(0)).optional().map_err(|error| error.to_string())?;
+            crate::today_plans::write_day_plan_in_transaction(
+                &transaction,
+                &workspace_id,
+                &current.id,
+                &date,
+                crate::today_plans::EXCLUDED,
+                version,
+                now,
+                None,
+                None,
+            )?;
+        }
+        transaction.execute("UPDATE tasks SET planned_date=?1,updated_at=?2,version=version+1 WHERE id=?3 AND workspace_id=?4", params![request.date, now, current.id, workspace_id]).map_err(|error| error.to_string())?;
+    }
+    if let Some(date) = request.date.as_deref() {
+        for id in dated_ids {
+            let version: Option<i64> = transaction.query_row("SELECT version FROM task_day_plans WHERE workspace_id=?1 AND task_id=?2 AND work_date=?3", params![workspace_id, id, date], |row| row.get(0)).optional().map_err(|error| error.to_string())?;
+            crate::today_plans::write_day_plan_in_transaction(
+                &transaction,
+                &workspace_id,
+                &id,
+                date,
+                crate::today_plans::INCLUDED,
+                version,
+                now,
+                None,
+                None,
+            )?;
+        }
+    }
+    bump_revision(&transaction)?;
+    let updated = load_task(&transaction, &current.id)?;
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(updated)
 }
 
 #[derive(Debug, Serialize)]
@@ -593,13 +708,17 @@ pub fn list_completed_task_page(
 
     let connection = database.open()?;
     let workspace_id = workspace_id(&connection)?;
-    ensure_subject(&connection, &workspace_id, &request.subject_id)?;
+    if let Some(subject_id) = request.subject_id.as_deref() {
+        ensure_subject(&connection, &workspace_id, subject_id)?;
+    }
+    let query = request.query.as_deref().unwrap_or("").trim();
     let total: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM tasks
-             WHERE workspace_id = ?1 AND subject_id = ?2
+             WHERE workspace_id = ?1 AND (?2 IS NULL OR subject_id = ?2)
+               AND instr(lower(title), lower(?3)) > 0
                AND status = 'done' AND deleted_at IS NULL AND day_instance_date IS NULL",
-            params![workspace_id, request.subject_id],
+            params![workspace_id, request.subject_id, query],
             |row| row.get(0),
         )
         .map_err(|error| error.to_string())?;
@@ -615,10 +734,11 @@ pub fn list_completed_task_page(
                     t.completed_at, t.version, t.day_instance_date, t.day_instance_kind,
                     t.day_instance_source_task_id, t.priority
              FROM tasks t
-             WHERE t.workspace_id = ?1 AND t.subject_id = ?2
+             WHERE t.workspace_id = ?1 AND (?2 IS NULL OR t.subject_id = ?2)
+               AND instr(lower(t.title), lower(?3)) > 0
                AND t.status = 'done' AND t.deleted_at IS NULL AND t.day_instance_date IS NULL
              ORDER BY t.completed_at DESC, t.id DESC
-             LIMIT ?3 OFFSET ?4",
+             LIMIT ?4 OFFSET ?5",
         )
         .map_err(|error| error.to_string())?;
     let mut tasks = statement
@@ -626,15 +746,16 @@ pub fn list_completed_task_page(
             params![
                 workspace_id,
                 request.subject_id,
+                query,
                 page_size,
-                (page - 1) * page_size
+                (page - 1).saturating_mul(page_size)
             ],
             task_from_row,
         )
         .map_err(|error| error.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
-    enrich_completed_task_page(&connection, &workspace_id, &request.subject_id, &mut tasks)?;
+    enrich_completed_task_page(&connection, &workspace_id, &mut tasks)?;
 
     Ok(CompletedTaskPageResult {
         tasks,
@@ -1028,6 +1149,41 @@ pub(crate) fn create_task_in_transaction(
     operation_type: Option<&str>,
     dependency_operation_id: Option<&str>,
 ) -> Result<(TaskDto, Option<String>), String> {
+    create_task_in_transaction_with_id(
+        transaction,
+        workspace_id,
+        request,
+        source_type,
+        expected_parent_version,
+        now,
+        cloud_state,
+        operation_type,
+        dependency_operation_id,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_task_in_transaction_with_id(
+    transaction: &Transaction<'_>,
+    workspace_id: &str,
+    request: &TaskCreateRequest,
+    source_type: &str,
+    expected_parent_version: Option<i64>,
+    now: i64,
+    cloud_state: Option<&crate::supabase::StorageModeSnapshot>,
+    operation_type: Option<&str>,
+    dependency_operation_id: Option<&str>,
+    client_task_id: Option<&str>,
+) -> Result<(TaskDto, Option<String>), String> {
+    if let Some(id) = client_task_id {
+        Uuid::parse_str(id)
+            .map_err(|_| "VALIDATION_ERROR: clientTaskId 必须是 UUID".to_string())?;
+        let exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND workspace_id=?2 AND deleted_at IS NULL)", params![id, workspace_id], |row| row.get(0)).map_err(|error| error.to_string())?;
+        if exists {
+            return Ok((load_task(transaction, id)?, None));
+        }
+    }
     validate_title(&request.title)?;
     validate_estimate(request.estimate_minutes)?;
     if let Some(date) = request.day_instance_date.as_deref() {
@@ -1080,7 +1236,9 @@ pub(crate) fn create_task_in_transaction(
             ensure_not_recurring(transaction, workspace_id, parent_id)?;
         }
     }
-    let id = Uuid::now_v7().to_string();
+    let id = client_task_id
+        .map(str::to_string)
+        .unwrap_or_else(|| Uuid::now_v7().to_string());
     let sort_order = next_sort_order_in_scope(
         transaction,
         workspace_id,
@@ -2552,14 +2710,13 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskDto> {
 fn enrich_completed_task_page(
     connection: &rusqlite::Connection,
     workspace_id: &str,
-    subject_id: &str,
     tasks: &mut [TaskDto],
 ) -> Result<(), String> {
     if tasks.is_empty() {
         return Ok(());
     }
     let page_task_ids = tasks.iter().map(|task| task.id.clone()).collect::<Vec<_>>();
-    let hierarchy = completed_task_hierarchy(connection, workspace_id, subject_id, &page_task_ids)?;
+    let hierarchy = completed_task_hierarchy(connection, workspace_id, &page_task_ids)?;
     let nodes = hierarchy
         .iter()
         .map(|(id, parent_id, title)| (id.clone(), (parent_id.clone(), title.clone())))
@@ -2593,47 +2750,45 @@ fn enrich_completed_task_page(
 fn completed_task_hierarchy(
     connection: &rusqlite::Connection,
     workspace_id: &str,
-    subject_id: &str,
     task_ids: &[String],
 ) -> Result<Vec<(String, Option<String>, String)>, String> {
     if task_ids.is_empty() {
         return Ok(Vec::new());
     }
     let placeholders = (0..task_ids.len())
-        .map(|index| format!("?{}", index + 3))
+        .map(|index| format!("?{}", index + 2))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
         "WITH RECURSIVE
-         ancestors(id, parent_id, title) AS (
-           SELECT id, parent_id, title FROM tasks
-           WHERE workspace_id = ?1 AND subject_id = ?2 AND deleted_at IS NULL
+         ancestors(id, parent_id, title, subject_id) AS (
+           SELECT id, parent_id, title, subject_id FROM tasks
+           WHERE workspace_id = ?1 AND deleted_at IS NULL
              AND id IN ({placeholders})
            UNION
-           SELECT parent.id, parent.parent_id, parent.title
+           SELECT parent.id, parent.parent_id, parent.title, parent.subject_id
            FROM tasks parent
            JOIN ancestors child ON child.parent_id = parent.id
-           WHERE parent.workspace_id = ?1 AND parent.subject_id = ?2
+           WHERE parent.workspace_id = ?1 AND parent.subject_id = child.subject_id
              AND parent.deleted_at IS NULL
          ),
-         descendants(id, parent_id, title) AS (
-           SELECT id, parent_id, title FROM tasks
-           WHERE workspace_id = ?1 AND subject_id = ?2 AND deleted_at IS NULL
+         descendants(id, parent_id, title, subject_id) AS (
+           SELECT id, parent_id, title, subject_id FROM tasks
+           WHERE workspace_id = ?1 AND deleted_at IS NULL
              AND id IN ({placeholders})
            UNION
-           SELECT child.id, child.parent_id, child.title
+           SELECT child.id, child.parent_id, child.title, child.subject_id
            FROM tasks child
            JOIN descendants parent ON child.parent_id = parent.id
-           WHERE child.workspace_id = ?1 AND child.subject_id = ?2
+           WHERE child.workspace_id = ?1 AND child.subject_id = parent.subject_id
              AND child.deleted_at IS NULL
          )
          SELECT id, parent_id, title FROM ancestors
          UNION
          SELECT id, parent_id, title FROM descendants"
     );
-    let mut values = Vec::<rusqlite::types::Value>::with_capacity(task_ids.len() + 2);
+    let mut values = Vec::<rusqlite::types::Value>::with_capacity(task_ids.len() + 1);
     values.push(workspace_id.to_string().into());
-    values.push(subject_id.to_string().into());
     values.extend(task_ids.iter().cloned().map(Into::into));
     let mut statement = connection
         .prepare(&sql)
@@ -3293,8 +3448,58 @@ pub async fn task_list(
         database,
         crate::storage_contract::BusinessDomain::Tasks,
         crate::storage_contract::StorageOperation::Query,
-        |database| list_tasks(database, request),
+        |database| {
+            if !request.today_only.unwrap_or(false) {
+                return list_tasks(database, request);
+            }
+            let work_date = request
+                .today_date
+                .ok_or_else(|| "VALIDATION_ERROR: 今日事项筛选缺少日期".to_string())?;
+            let subject_ids = match request.subject_id {
+                Some(id) => vec![id],
+                None => crate::subjects::list_subjects(database)?
+                    .into_iter()
+                    .map(|subject| subject.id)
+                    .collect(),
+            };
+            let mut tasks = Vec::new();
+            let mut revision = 0;
+            for subject_id in subject_ids {
+                let snapshot = crate::today_plans::snapshot(
+                    database,
+                    crate::today_plans::TaskDayPlanSnapshotRequest {
+                        subject_id,
+                        work_date: work_date.clone(),
+                    },
+                )?;
+                revision = revision.max(snapshot.revision);
+                tasks.extend(snapshot.tasks);
+            }
+            Ok(TaskListResult { tasks, revision })
+        },
         |database| crate::supabase::direct_cloud_task_list_for_command(database, direct_request),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn task_table_date_set(
+    database: tauri::State<'_, Database>,
+    request: TaskTableDateRequest,
+) -> Result<TaskDto, String> {
+    let database = database.inner().clone();
+    let direct_request = request.clone();
+    crate::storage_contract::route_async(
+        database,
+        crate::storage_contract::BusinessDomain::Planning,
+        crate::storage_contract::StorageOperation::Mutation,
+        |database| {
+            crate::supabase::ensure_repository_write_mode(database)?;
+            set_task_table_date(database, request)
+        },
+        |database| {
+            crate::supabase::direct_cloud_task_table_date_for_command(database, direct_request)
+        },
     )
     .await
 }
@@ -3442,9 +3647,11 @@ pub async fn task_recurring_estimate_set(
 pub async fn task_create(
     database: tauri::State<'_, Database>,
     request: TaskCreateRequest,
+    client_task_id: Option<String>,
 ) -> Result<TaskDto, String> {
     let database = database.inner().clone();
     let direct_request = request.clone();
+    let direct_id = client_task_id.clone();
     crate::storage_contract::route_async(
         database,
         crate::storage_contract::BusinessDomain::Tasks,
@@ -3452,6 +3659,28 @@ pub async fn task_create(
         |database| {
             crate::supabase::ensure_repository_write_mode(database)?;
             let state = crate::supabase::storage_mode(database)?;
+            if let Some(id) = client_task_id {
+                let mut connection = database.open()?;
+                let workspace_id = workspace_id(&connection)?;
+                let transaction = connection
+                    .transaction()
+                    .map_err(|error| error.to_string())?;
+                let (result, _) = create_task_in_transaction_with_id(
+                    &transaction,
+                    &workspace_id,
+                    &request,
+                    "manual",
+                    None,
+                    now_millis(),
+                    Some(&state),
+                    Some("task_create"),
+                    None,
+                    Some(&id),
+                )?;
+                bump_revision(&transaction)?;
+                transaction.commit().map_err(|error| error.to_string())?;
+                return Ok(result);
+            }
             let result = create_task_with_source(
                 database,
                 request,
@@ -3465,6 +3694,7 @@ pub async fn task_create(
                 database,
                 direct_request,
                 "manual",
+                direct_id,
             )
         },
     )
@@ -3524,6 +3754,7 @@ pub async fn task_create_quick(
                 database,
                 direct_request,
                 "timer_quick_create",
+                None,
             )
         },
     )
@@ -4605,7 +4836,8 @@ mod tests {
         let completed = list_completed_task_page(
             &database,
             CompletedTaskPageRequest {
-                subject_id: done.subject_id.clone(),
+                subject_id: Some(done.subject_id.clone()),
+                query: None,
                 page: Some(1),
                 page_size: Some(20),
             },
@@ -4638,7 +4870,8 @@ mod tests {
         let completed = list_completed_task_page(
             &database,
             CompletedTaskPageRequest {
-                subject_id: reopened.subject_id.clone(),
+                subject_id: Some(reopened.subject_id.clone()),
+                query: None,
                 page: Some(1),
                 page_size: Some(20),
             },
@@ -5323,10 +5556,47 @@ mod tests {
             .unwrap();
         expected.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.0.cmp(&left.0)));
 
+        let all_subjects = list_completed_task_page(
+            &database,
+            CompletedTaskPageRequest {
+                subject_id: None,
+                query: None,
+                page: Some(1),
+                page_size: Some(20),
+            },
+        )
+        .unwrap();
+        assert_eq!(all_subjects.total, 26);
+        assert_eq!(all_subjects.tasks[0].id, other_task.id);
+        let matched = list_completed_task_page(
+            &database,
+            CompletedTaskPageRequest {
+                subject_id: None,
+                query: Some("其他主体".into()),
+                page: Some(1),
+                page_size: Some(20),
+            },
+        )
+        .unwrap();
+        assert_eq!(matched.total, 1);
+        assert_eq!(matched.tasks[0].id, other_task.id);
+        let literal = list_completed_task_page(
+            &database,
+            CompletedTaskPageRequest {
+                subject_id: None,
+                query: Some("%_".into()),
+                page: Some(1),
+                page_size: Some(20),
+            },
+        )
+        .unwrap();
+        assert_eq!(literal.total, 0);
+
         let first = list_completed_task_page(
             &database,
             CompletedTaskPageRequest {
-                subject_id: subject_id.clone(),
+                subject_id: Some(subject_id.clone()),
+                query: None,
                 page: None,
                 page_size: None,
             },
@@ -5356,7 +5626,8 @@ mod tests {
         let second = list_completed_task_page(
             &database,
             CompletedTaskPageRequest {
-                subject_id,
+                subject_id: Some(subject_id),
+                query: None,
                 page: Some(2),
                 page_size: Some(20),
             },
@@ -5374,6 +5645,243 @@ mod tests {
                 .map(|(id, _)| id.as_str())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn flat_task_creation_retries_keep_one_identity() {
+        let database = database();
+        let mut connection = database.open().unwrap();
+        let workspace_id = workspace_id(&connection).unwrap();
+        let subject_id: String = connection
+            .query_row("SELECT id FROM subjects LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        let request = TaskCreateRequest {
+            subject_id,
+            parent_id: None,
+            day_instance_date: None,
+            title: "重试创建".into(),
+            planned_date: None,
+            estimate_minutes: None,
+            note: None,
+            project_name: None,
+            solution_name: None,
+        };
+        let client_id = Uuid::now_v7().to_string();
+        for _ in 0..2 {
+            let transaction = connection.transaction().unwrap();
+            let (task, _) = create_task_in_transaction_with_id(
+                &transaction,
+                &workspace_id,
+                &request,
+                "manual",
+                None,
+                now_millis(),
+                None,
+                None,
+                None,
+                Some(&client_id),
+            )
+            .unwrap();
+            assert_eq!(task.id, client_id);
+            transaction.commit().unwrap();
+        }
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM tasks WHERE id=?1",
+                [&client_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn table_date_controls_membership_and_keeps_standalone_task() {
+        let database = database();
+        let subject_id: String = database
+            .open()
+            .unwrap()
+            .query_row("SELECT id FROM subjects LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        let source = create_test_task(&database, &subject_id, None, "日期事项");
+        let today = "2026-11-27";
+        let assigned = set_task_table_date(
+            &database,
+            TaskTableDateRequest {
+                id: source.id.clone(),
+                expected_version: source.version,
+                date: Some(today.into()),
+                today_date: today.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(assigned.planned_date.as_deref(), Some(today));
+        let snapshot = crate::today_plans::snapshot(
+            &database,
+            crate::today_plans::TaskDayPlanSnapshotRequest {
+                subject_id: subject_id.clone(),
+                work_date: today.into(),
+            },
+        )
+        .unwrap();
+        assert!(snapshot
+            .tasks
+            .iter()
+            .any(
+                |task| task.day_instance_source_task_id.as_deref() == Some(source.id.as_str())
+                    && task.today_member
+            ));
+        let cleared = set_task_table_date(
+            &database,
+            TaskTableDateRequest {
+                id: source.id.clone(),
+                expected_version: assigned.version,
+                date: None,
+                today_date: today.into(),
+            },
+        )
+        .unwrap();
+        assert!(cleared.planned_date.is_none());
+        let snapshot = crate::today_plans::snapshot(
+            &database,
+            crate::today_plans::TaskDayPlanSnapshotRequest {
+                subject_id: subject_id.clone(),
+                work_date: today.into(),
+            },
+        )
+        .unwrap();
+        assert!(!snapshot
+            .tasks
+            .iter()
+            .any(
+                |task| task.day_instance_source_task_id.as_deref() == Some(source.id.as_str())
+                    && task.today_member
+            ));
+        let future = set_task_table_date(
+            &database,
+            TaskTableDateRequest {
+                id: source.id.clone(),
+                expected_version: cleared.version,
+                date: Some("2026-11-28".into()),
+                today_date: today.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(future.planned_date.as_deref(), Some("2026-11-28"));
+        let count: i64 = database.open().unwrap().query_row("SELECT count(*) FROM tasks WHERE day_instance_source_task_id=?1 AND day_instance_date='2026-11-28' AND deleted_at IS NULL", [&source.id], |row| row.get(0)).unwrap();
+        assert_eq!(count, 1);
+        let standalone = create_task(
+            &database,
+            TaskCreateRequest {
+                subject_id: subject_id.clone(),
+                parent_id: None,
+                day_instance_date: Some(today.into()),
+                title: "仅今日".into(),
+                planned_date: None,
+                estimate_minutes: None,
+                note: None,
+                project_name: None,
+                solution_name: None,
+            },
+        )
+        .unwrap();
+        let standalone_child = create_task(
+            &database,
+            TaskCreateRequest {
+                subject_id: subject_id.clone(),
+                parent_id: Some(standalone.id.clone()),
+                day_instance_date: Some(today.into()),
+                title: "仅今日子项".into(),
+                planned_date: None,
+                estimate_minutes: None,
+                note: None,
+                project_name: None,
+                solution_name: None,
+            },
+        )
+        .unwrap();
+        let converted = set_task_table_date(
+            &database,
+            TaskTableDateRequest {
+                id: standalone.id.clone(),
+                expected_version: standalone.version,
+                date: None,
+                today_date: today.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(converted.id, standalone.id);
+        assert!(converted.day_instance_date.is_none());
+        assert!(converted.planned_date.is_none());
+        let child = load_task(&database.open().unwrap(), &standalone_child.id).unwrap();
+        assert!(child.day_instance_date.is_none());
+        assert_eq!(child.parent_id.as_deref(), Some(converted.id.as_str()));
+        let dated_root = create_task(
+            &database,
+            TaskCreateRequest {
+                subject_id: subject_id.clone(),
+                parent_id: None,
+                day_instance_date: Some(today.into()),
+                title: "改期父项".into(),
+                planned_date: None,
+                estimate_minutes: None,
+                note: None,
+                project_name: None,
+                solution_name: None,
+            },
+        )
+        .unwrap();
+        let dated_child = create_task(
+            &database,
+            TaskCreateRequest {
+                subject_id: subject_id.clone(),
+                parent_id: Some(dated_root.id.clone()),
+                day_instance_date: Some(today.into()),
+                title: "改期子项".into(),
+                planned_date: None,
+                estimate_minutes: None,
+                note: None,
+                project_name: None,
+                solution_name: None,
+            },
+        )
+        .unwrap();
+        set_task_table_date(
+            &database,
+            TaskTableDateRequest {
+                id: dated_root.id.clone(),
+                expected_version: dated_root.version,
+                date: Some("2026-11-28".into()),
+                today_date: today.into(),
+            },
+        )
+        .unwrap();
+        let snapshot = crate::today_plans::snapshot(
+            &database,
+            crate::today_plans::TaskDayPlanSnapshotRequest {
+                subject_id: subject_id.clone(),
+                work_date: "2026-11-28".into(),
+            },
+        )
+        .unwrap();
+        for id in [&dated_root.id, &dated_child.id] {
+            assert!(snapshot
+                .tasks
+                .iter()
+                .any(|task| task.today_member
+                    && task.day_instance_source_task_id.as_ref() == Some(id)));
+        }
+        assert!(set_task_table_date(
+            &database,
+            TaskTableDateRequest {
+                id: standalone.id,
+                expected_version: standalone.version,
+                date: Some(today.into()),
+                today_date: today.into()
+            }
+        )
+        .unwrap_err()
+        .contains("VERSION_CONFLICT"));
     }
 
     #[test]
@@ -5435,7 +5943,8 @@ mod tests {
         let result = list_completed_task_page(
             &database,
             CompletedTaskPageRequest {
-                subject_id,
+                subject_id: Some(subject_id),
+                query: None,
                 page: Some(1),
                 page_size: Some(20),
             },
@@ -5489,7 +5998,8 @@ mod tests {
         let result = list_completed_task_page(
             &database,
             CompletedTaskPageRequest {
-                subject_id,
+                subject_id: Some(subject_id),
+                query: None,
                 page: Some(1),
                 page_size: Some(20),
             },

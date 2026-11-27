@@ -39,7 +39,8 @@ assert.match(storeSource, /const todayPlanTasks = reactive<Task\[\]>\(\[\]\)/);
 assert.match(storeSource, /const tasks = reactive<Task\[\]>\(initialTasks\)/);
 assert.match(storeSource, /function todayPlanTask\(taskId: string\)[\s\S]*return todayPlanTasks\.find/);
 assert.match(storeSource, /function replaceTodayTask\(record: TaskRecord\)[\s\S]*todayPlanTasks\.splice/);
-assert.match(storeSource, /async function saveTodayTask\([\s\S]*updateTaskRecord\([\s\S]*reloadTodayPlanForSubject/);
+assert.match(storeSource, /async function persistTodayTaskSnapshot\([\s\S]*updateTaskRecord\(/);
+assert.match(storeSource, /function saveTodayTask\([\s\S]*scheduleTodayTaskSave\(taskId\)[\s\S]*reloadTodayPlanForSubject/);
 assert.match(storeSource, /async function saveTaskPlanBatch\([\s\S]*dayInstanceDate\) await loadTodayPlan\(request\.subjectId, true\)[\s\S]*loadWorkspaceData\(true, false\)/, "批量编辑计划保存后必须强制刷新对应列表");
 assert.match(storeSource, /async function saveActualAdjustmentBatch\([\s\S]*loadWorkspaceData\(true, false\)[\s\S]*loadTodayPlan\(request\.subjectId, true\)/, "实际用时保存后必须刷新待办和今日计划");
 assert.match(storeSource, /function preserveTaskDerivedState\([\s\S]*todayMember: current\.todayMember[\s\S]*directMinutes: current\.directMinutes[\s\S]*selectable: current\.selectable/, "事项基础更新不得清空今日状态、实际用时和可计时状态");
@@ -58,7 +59,7 @@ assert.match(mainSource, /confirmPlanImport\([\s\S]*loadWorkspaceData\(true\)[\s
 
 const dialogSource = readFileSync(new URL("../src-ui/src/components/TimerTaskDialog.vue", import.meta.url), "utf8");
 assert.match(dialogSource, /const todayPlanPanelTasks = store\.todayPlanTasks/);
-assert.match(dialogSource, /executionPanelSourceTasks\(todayPlanPanelTasks, subjectId\.value, props\.mode\)/);
+assert.match(dialogSource, /executionPanelSourceTasks<PanelTask>\(todayPlanPanelTasks, subjectId\.value, props\.mode,/);
 assert.match(dialogSource, /executionPanelCurrentStatus\(/);
 
 console.log("today plan request verification passed");

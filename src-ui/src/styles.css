@@ -1628,6 +1628,15 @@ pre {
 .report-create-fields .el-select__selected-item, .report-create-fields .el-input__inner { color: var(--text); font-size: 11px; }
 
 .plan-edit-layout { min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); align-content: start; }
+.plan-view-switch { display: inline-flex; margin-left: auto; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-inset); }
+.plan-view-switch button { width: 32px; height: 30px; display: inline-flex; justify-content: center; align-items: center; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted); }
+.plan-view-switch button:hover { color: var(--text); background: var(--surface-hover); }
+.plan-view-switch button[aria-pressed="true"] { background: var(--panel-2); border-color: var(--line); color: var(--accent); box-shadow: 0 1px 3px rgb(0 0 0 / 12%); }
+.plan-view-switch button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.topbar.has-plan-view { grid-template-columns: auto minmax(0, 1fr) auto; }
+.topbar.has-plan-view .plan-view-switch { grid-column: 3; grid-row: 1; }
+.topbar.has-plan-view .topbar-tools { grid-column: 2; grid-row: 1; }
+.topbar.has-plan-view .global-timer-bar { max-width: 400px; }
 .plan-task-tabs { display: flex; align-items: center; gap: 4px; padding: 0 2px 8px; }
 .plan-task-tabs button { min-height: 34px; display: inline-flex; align-items: center; gap: 7px; border: 1px solid transparent; border-radius: 7px; padding: 6px 12px; color: var(--muted); background: transparent; font-size: 12px; }
 .plan-task-tabs button:hover { color: var(--text-soft); background: var(--surface-soft); }
